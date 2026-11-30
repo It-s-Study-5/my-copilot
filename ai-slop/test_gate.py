@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import gate
+from conduit_probe import MODULES
 
 
 class GateTests(unittest.TestCase):
@@ -25,6 +26,13 @@ class GateTests(unittest.TestCase):
 
     def git(self, *args, env=None):
         return subprocess.check_output(["git", "-C", str(self.root), *args], env=env)
+
+    def add_conduit_modules(self):
+        for filename in MODULES:
+            file = self.root / filename
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("")
+        self.git("add", "backend")
 
     def run_gate(self, *args):
         output = io.StringIO()
@@ -73,7 +81,7 @@ class GateTests(unittest.TestCase):
         source.write_text("edited")
         observed = []
 
-        def inspect(root, request):
+        def inspect(root, request, **kwargs):
             observed.append((self.git("show", ":backend/sample.js"), request))
             return {"status": "pass"}
 
@@ -86,6 +94,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.git("show", ":backend/sample.js"), b"staged")
 
     def test_model_failure_is_visible_and_blocks_otherwise_passing_commit(self):
+        self.add_conduit_modules()
         self.review.return_value = {"status": "unchecked", "reason": "모델 연결 실패"}
         with patch.object(gate, "check", return_value={"status": "pass"}):
             status, output = self.run_gate("--request", "제목 검사")
@@ -94,6 +103,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.review.call_args.args[1], "제목 검사")
 
     def test_index_changed_during_checks_requires_recheck(self):
+        self.add_conduit_modules()
         original_env = os.environ.copy()
         before = self.git("write-tree").decode().strip()
 
@@ -113,6 +123,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(self.git("show", ":article"), b"after")
 
     def test_console_displays_controller_exception(self):
+        self.add_conduit_modules()
         case = {"input": "", "expected": "422", "status": "unchecked",
                 "actual": {"error": "컨트롤러 실행 오류"}}
         with patch.object(gate, "check", return_value={"status": "unchecked", "details": {"cases": [case]}}):
@@ -122,6 +133,7 @@ class GateTests(unittest.TestCase):
         self.assertIn("컨트롤러 실행 오류", output)
 
     def test_chat_prompt_contains_failed_evidence_and_scope(self):
+        self.add_conduit_modules()
         cases = [
             {"input": "   ", "expected": "422", "actual": {"response": 201, "modelCreateCalls": 1},
              "status": "fail"},
@@ -140,6 +152,7 @@ class GateTests(unittest.TestCase):
         self.assertNotIn("정상 제목", output)
 
     def test_chat_prompt_for_pass_and_unavailable_probe(self):
+        self.add_conduit_modules()
         with patch.object(gate, "check", return_value={"status": "pass"}):
             status, output = self.run_gate("--prompt")
         self.assertEqual(status, 0)
@@ -150,3 +163,26 @@ class GateTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("Node 누락", output)
         self.assertNotIn("통과", output)
+
+    def test_generic_source_does_not_attempt_conduit_and_reports_static_scope(self):
+        source = self.root / "cmd" / "main.go"
+        source.parent.mkdir()
+        source.write_text("package main\nfunc main() {}\n")
+        self.git("add", "cmd")
+        with patch.object(gate, "check") as conduit, patch.object(gate, "scan") as debug:
+            status, output = self.run_gate("--json")
+            result = json.loads(output)
+            self.assertEqual(status, 0)
+            self.assertEqual(result["checks"], {})
+            self.assertIn("실행 시 동작", result["untested"])
+            self.assertIn("실행 시 동작", self.run_gate("--chat")[1])
+            self.assertNotIn("글 생성", self.run_gate()[1])
+            self.assertEqual(self.review.call_args.kwargs, {"checks": {}, "findings": []})
+            conduit.assert_not_called()
+            debug.assert_not_called()
+
+    def test_clean_chat_skips_without_contacting_the_model(self):
+        status, output = self.run_gate("--working", "--chat")
+        self.assertEqual(status, 0)
+        self.assertIn("검토할 소스 변경이 없어", output)
+        self.review.assert_not_called()

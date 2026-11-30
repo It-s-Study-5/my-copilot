@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from staged_slop import scan
+from staged_slop import MAX_SOURCE_BYTES, scan
 
 
 class StagedSlopTests(unittest.TestCase):
@@ -49,10 +49,41 @@ const message = 'console.log(3)';
 console.error('keep user-visible error');
 ''')
         for name in ('frontend/src/Example.test.tsx', 'frontend/src/__tests__/example.js',
-                     'backend/service.js', 'frontend/vite.config.js', 'frontend/src/style.css'):
+                     'node_modules/service.js', 'frontend/vite.config.js', 'frontend/src/style.css'):
             self.write(name, 'debugger;\n')
         self.git('add', '.')
         self.assertEqual(scan(self.root), [])
+
+    def test_generic_js_and_python_debuggers_keep_cli_output_and_strings(self):
+        self.write('tools/release.mts', 'console.log("result");\ndebugger;\n')
+        self.write('app.py', 'print("breakpoint()")\n# breakpoint()\nbreakpoint()\n')
+        self.write('pkg/test_thing.py', 'breakpoint()\n')
+        self.write('dist/generated.cjs', 'debugger;\n')
+        self.git('add', '.')
+        self.assertEqual([(f['path'], f['line'], f['rule']) for f in scan(self.root)],
+                         [('app.py', 3, 'python-breakpoint'), ('tools/release.mts', 2, 'debugger')])
+
+    def test_skips_binary_blobs_and_does_not_reflag_existing_breakpoint(self):
+        (self.root / 'binary.js').write_bytes(b'\xff\x00\n' + b'debugger;')
+        self.write('app.py', 'breakpoint()\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'baseline')
+        self.write('app.py', 'breakpoint()\nprint("working")\n')
+        (self.root / 'binary.js').write_bytes(b'\xff\x00\ndebugger;\n')
+        self.git('add', '.')
+        self.assertEqual(scan(self.root), [])
+
+    def test_skips_oversized_files_and_preimages_outside_generated_folders(self):
+        large = 'x' * MAX_SOURCE_BYTES + '\n'
+        self.write('was-large.js', large)
+        self.git('add', '.')
+        self.git('commit', '-qm', 'baseline')
+        self.write('was-large.js', 'debugger;\n')
+        self.write('bundle.js', 'debugger;\n' + large)
+        self.write('tables.py', 'breakpoint()\n' + large)
+        self.write('service.ts', 'debugger;\n')
+        self.git('add', '.')
+        self.assertEqual([(f['path'], f['rule']) for f in scan(self.root)], [('service.ts', 'debugger')])
 
     def test_rename_does_not_reflag_existing_lines(self):
         before, after = 'frontend/src/a.js', 'frontend/src/b.js'

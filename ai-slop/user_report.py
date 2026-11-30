@@ -62,7 +62,7 @@ def render(result, *, prompt=False):
     if failed:
         summary = _failure(failed[0])
     elif findings:
-        summary = "브라우저 코드에 디버그 문장이 남아 있어요."
+        summary = "변경한 코드에 디버그 문장이 남아 있어요."
     elif status == "unchecked":
         summary = "검사를 마치지 못했어요. 아래 원인을 확인하고 다시 실행해 주세요."
     elif status == "pass":
@@ -70,9 +70,9 @@ def render(result, *, prompt=False):
         if {"공백만 있는 제목", "일반 제목"} <= passed:
             summary = "글 생성 검사에서 공백 제목은 거부됐고 일반 제목은 통과했어요."
         else:
-            summary = "이번에 실행한 검사를 통과했어요."
+            summary = "변경된 코드의 검토를 마쳤어요." if not article else "이번에 실행한 검사를 통과했어요."
     else:
-        summary = "게시글 변경 사항을 다시 확인해야 해요."
+        summary = "변경 사항을 다시 확인해야 해요."
 
     lines = [summary]
     for case in failed:
@@ -139,5 +139,8 @@ def render_chat(result):
                 answer.append('고치려면 이 채팅에 “그거 고쳐줘”라고 보내세요. 검사 결과도 함께 전달돼요.')
             return "\n\n".join(answer)
     if agent.get("status") == "pass" and agent.get("feedback"):
-        return agent["feedback"].strip()
+        answer = agent["feedback"].strip()
+        if "article_title" not in result.get("checks", {}) and result.get("untested"):
+            answer += "\n\n확인하지 않은 범위 — " + ", ".join(result["untested"])
+        return answer
     return "질문에 대한 검사를 마치지 못했어요. " + agent.get("reason", "실행 결과를 확인할 수 없어요.")

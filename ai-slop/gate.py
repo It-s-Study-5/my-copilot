@@ -1,4 +1,4 @@
-"""Conduit demo commit gate. Run from a trusted local application checkout."""
+"""Review Git changes and run applicable checks. Run from a trusted local application checkout."""
 import argparse
 import json
 import os
@@ -7,8 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-from conduit_probe import check
-from staged_slop import scan
+from conduit_probe import check, is_applicable
+from staged_slop import debug_source, scan
 from slop_agent import review, review_paths
 from review_edits import working_tree_snapshot
 from user_report import render, render_chat
@@ -20,22 +20,21 @@ def git(root, *args):
     ).decode().strip()
 
 
-def evaluate(root, request):
+def evaluate(root, request, paths):
     findings = []
     checks = {}
-    try:
-        findings = scan(root)
-        checks["debug_traces"] = {"status": "fail" if findings else "pass"}
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
-        checks["debug_traces"] = {"status": "unchecked", "details": str(err)}
-    try:
+    if any(debug_source(path) for path in paths):
+        try:
+            findings = scan(root)
+            checks["debug_traces"] = {"status": "fail" if findings else "pass"}
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+            checks["debug_traces"] = {"status": "unchecked", "details": str(err)}
+    if is_applicable(root):
         checks["article_title"] = check(root)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
-        checks["article_title"] = {"status": "unchecked", "details": str(err)}
 
     if sys.stderr.isatty():
-        print("글 작성 동작을 확인하고 변경 코드를 검토하고 있어요…", file=sys.stderr, flush=True)
-    agent = review(root, request)
+        print("변경된 코드와 질문에 대한 근거를 확인하고 있어요…", file=sys.stderr, flush=True)
+    agent = review(root, request, checks=checks, findings=findings)
     agent["provider"] = "OpenAI API" if os.getenv("OPENAI_API_KEY") else "Codex CLI"
     states = [result["status"] for result in checks.values()] + [agent["status"]]
     if "fail" in states:
@@ -47,12 +46,14 @@ def evaluate(root, request):
     feedback = []
     if findings:
         feedback.append("표시된 줄의 디버그 흔적을 확인하고 불필요한 출력을 정리해 주세요.")
-    if checks["article_title"]["status"] == "fail":
+    if checks.get("article_title", {}).get("status") == "fail":
         feedback.append("게시글 생성 검사에서 기대값과 다른 입력을 확인하고 해당 처리를 수정해 주세요.")
     if "unchecked" in states:
         feedback.append("실행하지 못한 검사의 원인을 확인한 뒤 다시 시도해 주세요.")
+    untested = (["브라우저 화면", "실제 HTTP 연결과 DB 저장"] if "article_title" in checks
+                else ["프로젝트 빌드와 테스트", "실행 시 동작"])
     return dict(status=status, checks=checks, agent=agent, findings=findings, feedback=feedback,
-                untested=["브라우저 화면", "실제 HTTP 연결과 DB 저장"])
+                untested=untested)
 
 
 def main():
@@ -80,10 +81,11 @@ def main():
             os.environ["GIT_INDEX_FILE"] = str(Path(directory) / "index")
             try:
                 git(root, "read-tree", tree)
-                if args.hook and not review_paths(root):
-                    result = {"status": "skipped", "reason": "검사 대상인 제품 JS/TS 변경이 없어 커밋 검사를 건너뛰었어요."}
+                paths = review_paths(root)
+                if not paths:
+                    result = {"status": "skipped", "reason": "검토할 소스 변경이 없어 검사를 건너뛰었어요."}
                 else:
-                    result = evaluate(root, args.question or args.request or "이번 변경에서 구현 누락이나 불필요하게 추가된 코드를 확인해 주세요.")
+                    result = evaluate(root, args.question or args.request or "이번 변경에서 구현 누락이나 불필요하게 추가된 코드를 확인해 주세요.", paths)
             finally:
                 if original is None:
                     del os.environ["GIT_INDEX_FILE"]

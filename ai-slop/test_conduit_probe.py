@@ -3,7 +3,7 @@ import subprocess
 import tempfile
 import unittest
 
-from conduit_probe import check
+from conduit_probe import check, is_applicable
 
 
 CONTROLLER = """
@@ -69,3 +69,13 @@ class TestConduitProbe(unittest.TestCase):
         self.controller.write_text("throw new Error('unavailable');")
         self.git("add", "backend")
         self.assertEqual(check(self.root)["status"], "unchecked")
+
+    def test_applicability_only_uses_regular_files_in_the_active_index(self):
+        self.assertTrue(is_applicable(self.root))
+        self.controller.unlink()
+        self.assertTrue(is_applicable(self.root))
+        self.controller.symlink_to("../helper/helpers.js")
+        self.git("add", "backend")
+        self.assertFalse(is_applicable(self.root))
+        self.git("rm", "--cached", "backend/controllers/articles.js")
+        self.assertFalse(is_applicable(self.root))

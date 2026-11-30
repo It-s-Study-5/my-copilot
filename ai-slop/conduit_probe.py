@@ -16,6 +16,22 @@ MODULES = (
 SCOPE = "스테이지된 createArticle 컨트롤러와 오류 처리기. 요청, 응답, DB 모델은 대역."
 
 
+def is_applicable(root: Path) -> bool:
+    """Only enable the Conduit adapter when its modules are regular index files."""
+    entries = subprocess.check_output(
+        ["git", "--literal-pathspecs", "-C", str(root), "ls-files", "--stage", "-z", "--", *MODULES],
+        timeout=5, stderr=subprocess.PIPE,
+    )
+    paths = set()
+    for entry in entries.split(b"\0"):
+        if entry:
+            metadata, name = entry.split(b"\t", 1)
+            mode, _, stage = metadata.split()
+            if mode in {b"100644", b"100755"} and stage == b"0":
+                paths.add(os.fsdecode(name))
+    return set(MODULES) <= paths
+
+
 def check(root: Path) -> dict:
     details = {"scope": SCOPE, "cases": []}
     try:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -147,10 +149,20 @@ def _run_tool(project: Project, tool: str, name: str, file: str | None) -> tuple
     return observed, summary
 
 
+_START = time.monotonic()
+
+
+def _phase(name: str) -> None:
+    # 확장이 시간 초과로 프로세스를 끊으면 stdout JSON이 없다. 어느 단계에서 시간을 썼는지 확장이 알 수 있게
+    # 단계가 바뀔 때마다 stderr에 한 줄 남긴다. (static: 정적 분석, model: AI 응답 대기, tool: 그 밖의 처리)
+    print(f"code-impact phase={name} t={time.monotonic() - _START:.1f}", file=sys.stderr, flush=True)
+
+
 def analyze(
     root: str | Path, file: str | Path, line: int, col: int,
     depth: int = 3, model: Model | None = None,
 ) -> AnalysisResult:
+    _phase("static")
     root = Path(root).resolve()
     path = safe_path(root, file)
     if type(depth) is not int or depth < 1:
@@ -184,7 +196,11 @@ def analyze(
         nonlocal retries_left
         while True:
             try:
-                response = selected_model.complete(SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False))
+                _phase("model")
+                try:
+                    response = selected_model.complete(SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False))
+                finally:
+                    _phase("tool")
                 return _decode(response, final_only)
             # 공급자 예외에는 키/요청 내용이 포함될 수 있어 외부로 전달하지 않는다.
             # 일시 장애(HTTP 503 등)와 형식 오류가 재시도 1회를 함께 쓴다.

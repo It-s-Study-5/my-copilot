@@ -5,13 +5,19 @@ import { execFile } from "node:child_process";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { ChatSidebar } from "./sidebar";
+import { registerInlineCompletion } from "./inline-completion";
+import { impactFailure } from "./impact-error";
 
-const TERMINAL_NAME = "opencode";
+const TERMINAL_NAME = "Pico";
 
 export function activate(context: vscode.ExtensionContext) {
   const sidebar = new ChatSidebar(context);
   context.subscriptions.push(
     sidebar,
+    vscode.commands.registerCommand("opencode.setSlopKey", () =>
+      sidebar.setSlopKey(),
+    ),
+    registerInlineCompletion(() => sidebar.completionSession),
     vscode.window.registerWebviewViewProvider("opencode.chat", sidebar),
     vscode.commands.registerCommand("opencode.openChat", () =>
       vscode.commands.executeCommand("opencode.chat.focus"),
@@ -113,17 +119,23 @@ export function activate(context: vscode.ExtensionContext) {
       // 채팅에서 선택한 OpenAI 모델과 서버에 저장된 키를 쓴다. 하나라도 없으면 엔진을 돌리지 않고 이유를 보여준다.
       // (AI 분석이 없으면 카드가 영향 후보를 숨기므로 엔진을 돌려도 보여줄 것이 없다.)
       const model = sidebar.model;
-      const key = model?.providerID === "openai" ? await sidebar.openAIKey() : undefined;
+      const key =
+        model?.providerID === "openai" ? await sidebar.openAIKey() : undefined;
       const missing = !model
-        ? "OpenCode 채팅이 연결되지 않아 사용할 모델을 알 수 없습니다. 채팅에 연결한 뒤 다시 실행해 주세요."
+        ? "Pico 채팅이 연결되지 않아 사용할 모델을 알 수 없습니다. 채팅에 연결한 뒤 다시 실행해 주세요."
         : model.providerID !== "openai"
           ? `함수 영향도 분석은 OpenAI 모델이 필요합니다. 현재 채팅은 OpenAI 키 없이 서버 기본 모델(${model.providerID}/${model.id})을 쓰고 있습니다. OpenAI API 키를 연결해 주세요.`
           : !key
-            ? "OpenCode 서버에서 OpenAI API 키를 찾지 못했습니다. 채팅에서 OpenAI API 키를 연결한 뒤 다시 실행해 주세요."
+            ? "서버에서 OpenAI API 키를 찾지 못했습니다. 채팅에서 OpenAI API 키를 연결한 뒤 다시 실행해 주세요."
             : undefined;
       if (missing) {
         sidebar.showImpact(
-          { type: "impact", status: "done", ...shown, result: { error: { code: "MODEL_ERROR", message: missing } } },
+          {
+            type: "impact",
+            status: "done",
+            ...shown,
+            result: { error: { code: "MODEL_ERROR", message: missing } },
+          },
           root,
         );
         return;
@@ -135,6 +147,7 @@ export function activate(context: vscode.ExtensionContext) {
         CODE_IMPACT_MODEL: model!.id,
         CODE_IMPACT_API_KEY: key,
       };
+      const started = Date.now();
       const done = new Promise<void>((resolve) => {
         // 분석마다 id가 달라 채팅에 각자 메시지로 남으므로, 연달아 실행해도 서로 덮어쓰지 않는다.
         execFile(
@@ -155,7 +168,8 @@ export function activate(context: vscode.ExtensionContext) {
               result = {
                 error: {
                   code: "ENGINE_ERROR",
-                  message: `분석 엔진을 실행하지 못했습니다. ${engine}/.venv 설치를 확인해 주세요.`,
+                  // 실행 불가·시간 초과(프로젝트 규모/AI 지연)·내부 오류를 구분한다.
+                  message: impactFailure(error, stderr, Date.now() - started),
                 },
               };
             }

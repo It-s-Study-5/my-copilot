@@ -10,6 +10,14 @@ import {
 import { ensureLocalServer } from "./local-server";
 import { ensureCli } from "./cli-download";
 import { ChatSession } from "./chat";
+import { resolveSlopKey, runSlop } from "./slop";
+
+function slopScope(folder: vscode.WorkspaceFolder, address?: string) {
+  if (["file", "vscode-remote"].includes(folder.uri.scheme) &&
+      (!address || ["localhost", "127.0.0.1", "[::1]"].includes(new URL(address).hostname))) {
+    return `slop.openai:${folder.uri.toString()}`;
+  }
+}
 
 export class ChatSidebar
   implements vscode.WebviewViewProvider, vscode.Disposable
@@ -64,18 +72,25 @@ export class ChatSidebar
         case "pickModel":
           void this.pickModel();
           break;
-        case "connectOpenAI":
+        case "connectOpenAI": {
+          const folder = vscode.workspace.workspaceFolders?.[0];
+          const scope = folder && this.state.status === "connected" && vscode.workspace.isTrusted
+            ? slopScope(folder, this.state.address) : undefined;
           void this.chat?.connectOpenAI(() =>
             vscode.window.showInputBox({
               title: "OpenAI API 키 연결",
-              prompt: "이 OpenCode 서버에 등록할 OpenAI API 키를 입력하세요.",
+              prompt: scope
+                ? "OpenCode 서버에 등록하고 이 폴더의 /slop에도 사용할 키를 VS Code에 안전하게 저장합니다."
+                : "이 OpenCode 서버에 등록할 OpenAI API 키를 입력하세요.",
               password: true,
               ignoreFocusOut: true,
               validateInput: (value) =>
                 value.trim() ? undefined : "OpenAI API 키를 입력해 주세요.",
             }),
+            scope ? async (key) => { await this.rememberSlopKey(scope, key); } : undefined,
           );
           break;
+        }
         case "continueModel":
           this.chat?.continueModel();
           break;
@@ -119,7 +134,7 @@ export class ChatSidebar
     return this.chat?.state.model;
   }
 
-  // OpenCode 서버에 저장된 OpenAI API 키. 찾지 못하면 undefined.
+  // 서버에 저장된 OpenAI API 키. 찾지 못하면 undefined.
   async openAIKey() {
     return this.chat?.openAIKey();
   }
@@ -127,7 +142,7 @@ export class ChatSidebar
   showImpact(impact: Omit<ImpactState, "after">, root: string) {
     const after =
       this.impacts.get(impact.id)?.after ??
-      this.chat?.state.messages.length ??
+      this.chat?.displayedMessageCount ??
       0;
     const state = { ...impact, after };
     this.impacts.set(impact.id, state);
@@ -156,11 +171,43 @@ export class ChatSidebar
     }
   }
 
+  async setSlopKey() {
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const scope = folder && slopScope(folder);
+    if (!scope || !vscode.workspace.isTrusted) {
+      void vscode.window.showWarningMessage("신뢰하는 작업 폴더에서 Slop 키를 설정해 주세요.");
+      return;
+    }
+    const key = (await this.promptSlopKey())?.trim();
+    if (key && await this.rememberSlopKey(scope, key)) {
+      void vscode.window.showInformationMessage("이 폴더의 Slop 키를 저장했습니다.");
+    }
+  }
+
+  private promptSlopKey(token?: vscode.CancellationToken) {
+    return vscode.window.showInputBox({
+      title: "Slop 검사에 사용할 OpenAI API 키",
+      prompt: "이 폴더의 /slop 검사에 사용할 키를 VS Code에 안전하게 저장합니다.",
+      password: true,
+      ignoreFocusOut: true,
+      validateInput: (value) => value.trim() ? undefined : "OpenAI API 키를 입력해 주세요.",
+    }, token);
+  }
+
+  private async rememberSlopKey(scope: string, key: string) {
+    try { await this.context.secrets.store(scope, key); return true; }
+    catch { void vscode.window.showWarningMessage("이 폴더의 Slop 키를 저장하지 못했습니다. 다음 검사 때 다시 입력할 수 있습니다."); return false; }
+  }
+
   private get address() {
     return vscode.workspace
       .getConfiguration("opencode")
       .get<string>("serverUrl", "")
       .trim();
+  }
+
+  get completionSession() {
+    return this.controller && !this.controller.signal.aborted && this.chat?.state.ready ? this.chat : undefined;
   }
 
   private update(state: ConnectionState) {
@@ -172,7 +219,7 @@ export class ChatSidebar
     const chat = this.chat;
     await chat?.pickModel(async (models) => {
       if (!models.length) {
-        void vscode.window.showInformationMessage("사용 가능한 GPT 모델이 없습니다. OpenCode 서버의 OpenAI 연결을 확인해 주세요.");
+        void vscode.window.showInformationMessage("사용 가능한 GPT 모델이 없습니다. 서버의 OpenAI 연결을 확인해 주세요.");
         return;
       }
       const current = chat.state.model;
@@ -209,7 +256,7 @@ export class ChatSidebar
           type: "connection",
           status: "starting",
           address: "자동 연결",
-          message: "로컬 OpenCode 서버를 준비하는 중입니다…",
+          message: "로컬 서버를 준비하는 중입니다…",
         });
         // cliPath overrides; otherwise the CLI matching this extension version is downloaded once.
         let cli = vscode.workspace
@@ -222,11 +269,11 @@ export class ChatSidebar
             status: "starting",
             address: "자동 연결",
             message:
-              "OpenCode CLI를 준비하는 중입니다. 처음 한 번만 내려받습니다…",
+              "서버용 CLI를 준비하는 중입니다. 처음 한 번만 내려받습니다…",
           });
           cli = await ensureCli(
             this.context.globalStorageUri.fsPath,
-            String(this.context.extension.packageJSON.version),
+            String(this.context.extension.packageJSON.opencodeCliVersion),
             controller.signal,
           );
         }
@@ -274,6 +321,37 @@ export class ChatSidebar
             () => {
               void this.view?.webview.postMessage({ type: "sent" });
             },
+            async (root, question, signal) => {
+              const folder = vscode.workspace.workspaceFolders?.find((item) => item.uri.fsPath === root);
+              if (!vscode.workspace.isTrusted) {
+                throw new Error("작업 폴더를 신뢰한 뒤 다시 검사해 주세요.");
+              }
+              const scope = folder && slopScope(folder, address);
+              if (!folder || !scope) {
+                throw new Error("Slop은 OpenCode와 같은 호스트에 열린 작업 폴더에서 실행해 주세요.");
+              }
+              if (vscode.workspace.textDocuments.some((doc) => doc.isDirty && vscode.workspace.getWorkspaceFolder(doc.uri)?.uri.toString() === folder.uri.toString())) {
+                throw new Error("작업 폴더에 저장하지 않은 파일이 있어요. 저장한 뒤 다시 검사해 주세요.");
+              }
+              const input = new vscode.CancellationTokenSource();
+              const cancel = () => input.cancel();
+              signal.addEventListener("abort", cancel, { once: true });
+              try {
+                signal.throwIfAborted();
+                const apiKey = await resolveSlopKey(
+                  () => this.context.secrets.get(scope),
+                  process.env.OPENAI_API_KEY,
+                  () => this.chat?.openAIKey(signal) ?? Promise.resolve(undefined),
+                  () => this.promptSlopKey(input.token),
+                  async (key) => { await this.rememberSlopKey(scope, key); },
+                  signal,
+                );
+                return runSlop(path.join(this.context.extensionPath, "dist", "ai-slop", "gate.py"), root, question, signal, apiKey);
+              } finally {
+                signal.removeEventListener("abort", cancel);
+                input.dispose();
+              }
+            },
           );
         }
         this.chat.authenticate(password);
@@ -299,9 +377,9 @@ export class ChatSidebar
 
   private async configure() {
     const address = await vscode.window.showInputBox({
-      title: "OpenCode 서버 주소",
+      title: "서버 주소",
       value: this.address,
-      placeHolder: "자동 연결 (로컬 OpenCode)",
+      placeHolder: "자동 연결 (로컬 서버)",
       prompt:
         "비워 두면 로컬 서버를 자동 실행·연결합니다. 직접 연결하려면 HTTP(S) 주소를 입력하세요.",
       ignoreFocusOut: true,
@@ -345,7 +423,7 @@ export class ChatSidebar
   private async authenticate() {
     const address = this.address;
     const password = await vscode.window.showInputBox({
-      title: "OpenCode 서버 비밀번호",
+      title: "서버 비밀번호",
       prompt:
         "서버의 OPENCODE_PASSWORD를 입력하세요. 창을 닫으면 비밀번호가 지워집니다.",
       password: true,
@@ -376,7 +454,7 @@ export class ChatSidebar
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
   <link rel="stylesheet" href="${asset("chat.css")}">
-  <title>OpenCode Chat</title>
+  <title>Pico Chat</title>
 </head>
 <body>
   <section class="connection" aria-label="서버 연결">
@@ -391,7 +469,7 @@ export class ChatSidebar
     </div>
   </section>
   <section id="session-selection" aria-label="채팅 에이전트와 모델" hidden>
-    <span id="active-agent" aria-live="polite"></span>
+    <span id="active-agent">Pico</span>
     <button id="pick-model" type="button" class="model-button" aria-label="모델 선택" disabled>모델 선택</button>
   </section>
   <p id="model-notice" role="status" hidden></p>
@@ -402,8 +480,8 @@ export class ChatSidebar
   <main id="conversation" role="log" aria-label="채팅 메시지" aria-live="polite">
     <div id="messages">
       <div id="empty-state" class="empty-state">
-        <h2>OpenCode Chat</h2>
-        <p id="empty-message">작업할 프로젝트를 열고<br>OpenCode 서버에 연결해 주세요.</p>
+        <h2>Pico Chat</h2>
+        <p id="empty-message">작업할 프로젝트를 열고<br>서버에 연결해 주세요.</p>
       </div>
     </div>
   </main>
@@ -411,7 +489,7 @@ export class ChatSidebar
   <section id="interaction" aria-label="메시지 입력 및 요청 응답">
     <section id="requests" aria-label="응답이 필요한 요청"></section>
     <form id="composer" aria-label="메시지 작성">
-      <textarea id="prompt" rows="3" maxlength="100000" placeholder="무엇을 도와드릴까요?" aria-label="메시지" aria-describedby="composer-hint"></textarea>
+      <textarea id="prompt" rows="3" maxlength="100000" placeholder="질문을 입력하거나 /slop으로 변경 코드를 확인하세요." aria-label="메시지" aria-describedby="composer-hint"></textarea>
       <div class="composer-footer">
         <small id="composer-hint" role="status">채팅 준비 중</small>
         <button type="submit" class="send-button" aria-label="전송" disabled title="전송 (Enter)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m14 2-12 5 5 2 2 5 5-12ZM7 9l7-7"/></svg></button>
